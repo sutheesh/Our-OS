@@ -33,8 +33,9 @@ QEMU_FLAGS   := \
     -no-reboot \
     -no-shutdown
 
-# Cargo / Rust settings — source $HOME/.cargo/env so rustup is on PATH
-CARGO        := source $$HOME/.cargo/env && cargo
+# Cargo / Rust settings — add rustup to PATH. `.` is the POSIX spelling of
+# `source`, which dash (make's /bin/sh on Debian/Ubuntu) does not have.
+CARGO        := if [ -f "$$HOME/.cargo/env" ]; then . "$$HOME/.cargo/env"; fi; cargo
 CARGO_FLAGS  := --release \
     -Z build-std=core,alloc,compiler_builtins \
     -Z build-std-features=compiler-builtins-mem \
@@ -122,7 +123,7 @@ debug: iso disk
 
 # ── 6. Clean ──────────────────────────────────────────────────────────────────
 clean:
-	cd $(KERNEL_DIR) && source $$HOME/.cargo/env && cargo clean
-	cd $(USER_DIR) && source $$HOME/.cargo/env && cargo clean
+	cd $(KERNEL_DIR) && $(CARGO) clean
+	cd $(USER_DIR) && $(CARGO) clean
 	@rm -rf $(ISO_DIR) $(ISO_IMAGE) $(INITRD_IMG) $(DISK_IMG)
 	@echo "==> Cleaned."
