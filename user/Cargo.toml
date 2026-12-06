@@ -1,0 +1,13 @@
+[package]
+name = "user"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "user"
+path = "src/main.rs"
+
+[dependencies]
+
+# Standalone crate: not part of the parent workspace.
+[workspace]

@@ -1,0 +1,21 @@
+# ── Rust / Cargo build output ────────────────────────────────────────────────
+# Kernel is a workspace member → target/; user/ is its own crate → user/target/.
+target/
+user/target/
+
+# ── Bootable image & build staging ───────────────────────────────────────────
+iso_root/
+os.iso
+
+# ── Generated filesystem images (rebuilt by `make initrd` / `make disk`) ─────
+initrd.img
+disk.img
+
+# ── Cloned bootloader (fetched automatically by `make iso`) ──────────────────
+limine/
+
+# ── Runtime / debug logs ─────────────────────────────────────────────────────
+serial.log
+
+# ── OS-level ─────────────────────────────────────────────────────────────────
+.DS_Store

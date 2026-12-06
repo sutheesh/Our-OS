@@ -1,0 +1,12 @@
+[build]
+target = "x86_64-unknown-none.json"
+
+[target.'cfg(target_os = "none")']
+rustflags = [
+    "-C", "link-arg=-T/Users/sutheeshsukumaran/Developer/OS/kernel/linker.ld",
+    "-C", "link-arg=--no-rosegment",
+]
+
+[unstable]
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
