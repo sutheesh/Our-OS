@@ -1,0 +1,107 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ISO
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The build uses `-Z build-std` and a JSON target spec, so it needs nightly
+      # plus the `rust-src` component. Runners ship rustup already.
+      - name: Install Rust nightly
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup default nightly
+          rustc -V
+          cargo -V
+
+      - name: Install ISO tooling
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorriso mtools
+
+      # kernel/.cargo/config.toml and user/.cargo/config.toml hard-code an
+      # absolute `-T…/linker.ld` path. Point them at this checkout.
+      - name: Point linker scripts at the workspace
+        run: |
+          sed -i -E "s|-T.*/kernel/linker\.ld|-T$PWD/kernel/linker.ld|" kernel/.cargo/config.toml
+          sed -i -E "s|-T.*/user/linker\.ld|-T$PWD/user/linker.ld|" user/.cargo/config.toml
+          grep -n "linker.ld" kernel/.cargo/config.toml user/.cargo/config.toml
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            user/target
+          key: ${{ runner.os }}-nightly-${{ hashFiles('**/Cargo.lock', '**/*.json', 'Makefile') }}
+          restore-keys: |
+            ${{ runner.os }}-nightly-
+
+      - name: Build kernel, user program and ISO
+        run: make iso
+
+      - name: Build FAT disk image
+        run: make disk
+
+      - name: Show build outputs
+        run: ls -lh os.iso disk.img initrd.img
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: os-iso
+          path: |
+            os.iso
+            disk.img
+          if-no-files-found: error
+
+  smoke-test:
+    name: Smoke test (QEMU boot)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: os-iso
+
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
+
+      - name: Boot the ISO headlessly and check serial output
+        run: |
+          set -o pipefail
+          ls -lh os.iso disk.img
+          # The kernel never returns, so cap the boot and inspect the serial log.
+          timeout 90s qemu-system-x86_64 \
+            -M pc -m 256M \
+            -cdrom os.iso -boot d \
+            -drive file=disk.img,format=raw,if=ide,index=0 \
+            -nic user,model=e1000 \
+            -display none -serial file:serial.log \
+            -no-reboot -no-shutdown || true
+          echo "===== serial.log ====="
+          cat serial.log
+          echo "======================"
+          grep -q '\[serial\] Hello, kernel!' serial.log
+          grep -q '\[vfs\] FAT mounted' serial.log
+          grep -q '\[kernel\] pid 0 exited with code 0' serial.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: serial-log
+          path: serial.log
