@@ -22,8 +22,8 @@ jobs:
       # plus the `rust-src` component. Runners ship rustup already.
       - name: Install Rust nightly
         run: |
-          rustup toolchain install nightly --profile minimal --component rust-src
-          rustup default nightly
+          rustup toolchain install nightly-2026-08-15 --profile minimal --component rust-src
+          rustup default nightly-2026-08-15
           rustc -V
           cargo -V
 
@@ -51,7 +51,21 @@ jobs:
             ${{ runner.os }}-nightly-
 
       - name: Build kernel, user program and ISO
-        run: make iso
+        run: |
+          set -o pipefail
+          status=0
+          # `|| status=$?` keeps the runner's implicit `bash -e` from aborting
+          # before the failure summary is written.
+          make iso 2>&1 | tee build.log || status=$?
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "### make iso failed"
+              echo '```'
+              tail -n 60 build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit $status
+          fi
 
       - name: Build FAT disk image
         run: make disk
