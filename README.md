@@ -5,16 +5,14 @@ ring-3 user program, a virtual filesystem with real storage drivers, and a
 software-rendered GUI — all booted by [Limine](https://limine-bootproject.org/)
 and running in QEMU (or VirtualBox).
 
-```
-●  Our OS   Desktop   File  Edit  View  Window  Help           Sun Aug 16   3:42 PM
-┌──────────────────────────────────────────────────────────────────────────────┐
-│                                                                              │
-│                            ( desktop wallpaper )                             │
-│                                                                              │
-└──────────────────────────────────────────────────────────────────────────────┘
-           ⌾   📁   ⌨   📝   ⚙   🧮   ⓘ
-                ( macOS-style dock )
-```
+<p align="center">
+  <img src="docs/screenshots/desktop.png" width="49%"
+       alt="Our OS desktop: menu bar with the live clock, macOS-style dock, and a File Explorer window listing files from the FAT disk">
+  <img src="docs/screenshots/boot-splash.png" width="49%"
+       alt="Boot splash: the Our OS mark and progress bar while the kernel swaps in its own page tables">
+</p>
+
+<p align="center"><sub>Captured from <code>make run</code> in QEMU &mdash; 1280&times;800, software-rendered.</sub></p>
 
 The shell is a macOS-inspired layout — a top **menu bar** (app name, File/Edit/
 View menus, live clock + date from the CMOS RTC, dark/light toggle) and a bottom
