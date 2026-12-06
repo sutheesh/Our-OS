@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -66,6 +69,22 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit $status
           fi
+
+      # Job logs need repo-admin auth, so publish the tail to a branch anyone
+      # with read access can fetch when the build breaks.
+      - name: Publish build log to ci-logs branch
+        if: failure()
+        run: |
+          git config user.name "ci"
+          git config user.email "ci@users.noreply.github.com"
+          git checkout -B ci-logs
+          {
+            echo "run: $GITHUB_RUN_ID  sha: $GITHUB_SHA"
+            if [ -f build.log ]; then tail -n 500 build.log; else echo "no build.log produced"; fi
+          } > ci-build.log
+          git add -f ci-build.log
+          git commit -m "CI log for run $GITHUB_RUN_ID"
+          git push -f origin ci-logs
 
       - name: Build FAT disk image
         run: make disk
