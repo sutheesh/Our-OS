@@ -27,6 +27,7 @@
 
 use core::arch::naked_asm;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 // ── MSR addresses ─────────────────────────────────────────────────────────────
 
@@ -278,6 +279,9 @@ struct WinFillReq {
     color: u32,
 }
 
+// pixels used by program windows
+static WINDOW_PIXELS: AtomicUsize = AtomicUsize::new(0);
+
 /// `win_create(req)`: create a window owned by the kernel's compositor and
 /// return its id (or `u64::MAX` on error).
 fn sys_win_create(req: u64) -> u64 {
@@ -288,10 +292,17 @@ fn sys_win_create(req: u64) -> u64 {
     let r = unsafe { core::ptr::read_unaligned(req as *const WinCreateReq) };
     let w = r.w as usize;
     let h = r.h as usize;
-    // Reject empty or absurdly large windows.
-    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+    // window size limit
+    let (screen_w, screen_h) = crate::framebuffer::screen_size();
+    if w == 0 || h == 0 || w > screen_w || h > screen_h {
         return u64::MAX;
     }
+    // total window memory
+    let used = WINDOW_PIXELS.load(Ordering::Relaxed);
+    if used + w * h > screen_w * screen_h {
+        return u64::MAX;
+    }
+    WINDOW_PIXELS.store(used + w * h, Ordering::Relaxed);
     crate::compositor::create_window(r.x, r.y, w, h, "user") as u64
 }
 
