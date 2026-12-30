@@ -28,12 +28,28 @@ use crate::task::TaskId;
 const PS2_DATA: u16 = 0x60;
 const PS2_STATUS: u16 = 0x64;
 
+pub const CTRL_S: u8 = 0x13;
+
+// extra keys
+pub const KEY_UP: u8 = 0x80;
+pub const KEY_DOWN: u8 = 0x81;
+pub const KEY_LEFT: u8 = 0x82;
+pub const KEY_RIGHT: u8 = 0x83;
+pub const KEY_HOME: u8 = 0x84;
+pub const KEY_END: u8 = 0x85;
+pub const KEY_PAGE_UP: u8 = 0x86;
+pub const KEY_PAGE_DOWN: u8 = 0x87;
+pub const KEY_DELETE: u8 = 0x88;
+
 // ── Modifier state ───────────────────────────────────────────────────────────
 
 /// True while either Shift key is held down.
 static SHIFT: AtomicBool = AtomicBool::new(false);
+static CTRL: AtomicBool = AtomicBool::new(false);
 /// Caps Lock toggle.
 static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
+// arrow key prefix
+static EXTENDED: AtomicBool = AtomicBool::new(false);
 
 // ── Echo ring buffer ─────────────────────────────────────────────────────────
 //
@@ -212,13 +228,26 @@ pub fn next_key_timeout(ticks: u64) -> NextKeyTimeout {
 /// Called from the keyboard IRQ handler. Scancode set 1: the low 7 bits are the
 /// key number, and bit 7 is set on key *release*.
 pub fn handle_scancode(scancode: u8) {
+    if scancode == 0xE0 {
+        EXTENDED.store(true, Ordering::Relaxed);
+        return;
+    }
+    let extended = EXTENDED.swap(false, Ordering::Relaxed);
     let released = scancode & 0x80 != 0;
     let code = scancode & 0x7F;
 
     // Track modifiers (their release events must not echo anything).
     match code {
         0x2A | 0x36 => {
+            // fake Shift
+            if extended {
+                return;
+            }
             SHIFT.store(!released, Ordering::Relaxed);
+            return;
+        }
+        0x1D => {
+            CTRL.store(!released, Ordering::Relaxed);
             return;
         }
         0x3A => {
@@ -235,7 +264,16 @@ pub fn handle_scancode(scancode: u8) {
         return;
     }
 
+    // shortcuts
+    if CTRL.load(Ordering::Relaxed) {
+        if code == 0x1F {
+            push_byte(CTRL_S);
+        }
+        return;
+    }
+
     match code {
+        0x01 => push_byte(0x1B), // escape
         0x0E => push_byte(0x08), // backspace
         0x1C => push_byte(b'\n'), // enter
         0x0F => {
@@ -245,6 +283,16 @@ pub fn handle_scancode(scancode: u8) {
             }
         }
         0x39 => push_byte(b' '), // space
+        // arrows and numpad
+        0x48 => push_byte(KEY_UP),
+        0x50 => push_byte(KEY_DOWN),
+        0x4B => push_byte(KEY_LEFT),
+        0x4D => push_byte(KEY_RIGHT),
+        0x47 => push_byte(KEY_HOME),
+        0x4F => push_byte(KEY_END),
+        0x49 => push_byte(KEY_PAGE_UP),
+        0x51 => push_byte(KEY_PAGE_DOWN),
+        0x53 => push_byte(KEY_DELETE),
         _ => {
             if let Some(c) = translate(code) {
                 push_byte(c as u8);

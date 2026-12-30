@@ -44,6 +44,9 @@ use crate::serial_println;
 /// it isn't running, plus room for nested interrupts while it is).
 const KERNEL_STACK_SIZE: usize = 16 * 1024;
 
+// crashed program
+pub const CRASH_EXIT_CODE: u64 = 139;
+
 /// Number of general-purpose registers saved/restored around a switch.
 const GPR_COUNT: usize = 15;
 /// GPR region + the CPU's own interrupt frame (RIP, CS, RFLAGS, RSP, SS).

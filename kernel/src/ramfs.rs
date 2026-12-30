@@ -54,9 +54,11 @@ impl RamFs {
 
 impl Filesystem for RamFs {
     fn open(&self, path: &str) -> Option<OpenFile> {
+        // ignore first slash
+        let path = path.trim_start_matches('/');
         self.files
             .iter()
-            .find(|(name, _)| *name == path)
+            .find(|(name, _)| name.trim_start_matches('/') == path)
             .map(|(_, data)| OpenFile::new(data.to_vec()))
     }
 

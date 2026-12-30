@@ -211,17 +211,15 @@ python3 mkfont.py fonts/Inter.ttf 18
 - Software rendering only (no GPU) — blur is downsampled/box blur and animations
   are kept minimal.
 - Single core; the scheduler is cooperative (async), not preemptive.
-- `FAT16`/`ATA` support root-level **creation** (File Explorer → right-click → New Folder / New File, persisted to `disk.img`), but not file-content writes yet.
-- The shell's menu labels (File/Edit/View) are visual only — no dropdown menus yet.
-- `kernel/.cargo/config.toml` contains a **machine-specific absolute path** to
-  `kernel/linker.ld`; update it if you move the project.
+- New files and folders can only be created in the root of the FAT disk. Files anywhere on it can be edited in Notepad (File → Save, or Ctrl+S).
+- Notepad opens files up to 1 MiB; bigger ones open read-only. The font only covers ASCII, so other characters show as `?`, but they're kept as they are when you save.
 - System call surface is intentionally minimal (file I/O + two windowing calls).
 
 ## Roadmap
 
-- [ ] Working File/Edit/View dropdown menus
+- [x] Working File/Edit/View dropdown menus
 - [ ] Custom wallpaper images loaded from the FAT disk
 - [ ] Preemptive multitasking (multiple processes)
-- [ ] FAT file-content writes (open → edit → save)
+- [x] FAT file-content writes (open → edit → save)
 - [ ] Window minimize-to-dock animations and hover magnification
 - [ ] More fonts / UI scale, accent-color picker

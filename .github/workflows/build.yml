@@ -33,14 +33,6 @@ jobs:
       - name: Install ISO tooling
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorriso mtools
 
-      # kernel/.cargo/config.toml and user/.cargo/config.toml hard-code an
-      # absolute `-T…/linker.ld` path. Point them at this checkout.
-      - name: Point linker scripts at the workspace
-        run: |
-          sed -i -E "s|-T.*/kernel/linker\.ld|-T$PWD/kernel/linker.ld|" kernel/.cargo/config.toml
-          sed -i -E "s|-T.*/user/linker\.ld|-T$PWD/user/linker.ld|" user/.cargo/config.toml
-          grep -n "linker.ld" kernel/.cargo/config.toml user/.cargo/config.toml
-
       - name: Cache cargo registry and build artifacts
         uses: actions/cache@v4
         with:

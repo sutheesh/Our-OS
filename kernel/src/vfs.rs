@@ -70,6 +70,11 @@ pub trait Filesystem: Send + Sync {
     fn rename(&self, _dir_path: &str, _old: &str, _new: &str) -> bool {
         false
     }
+
+    // save file
+    fn write(&self, _path: &str, _data: &[u8]) -> bool {
+        false
+    }
 }
 
 /// The mounted filesystems, in mount order.
@@ -130,6 +135,17 @@ pub fn rename_at(mount: usize, dir_path: &str, old: &str, new: &str) -> bool {
     }
 }
 
+pub fn write_at(mount: usize, path: &str, data: &[u8]) -> bool {
+    let fss = FS.lock();
+    fss.get(mount).is_some_and(|fs| fs.write(path, data))
+}
+
+// save new file
+pub fn write_new(name: &str, data: &[u8]) -> Option<usize> {
+    let fss = FS.lock();
+    (0..fss.len()).rev().find(|&i| fss[i].write(name, data))
+}
+
 /// Open `path`, returning a file descriptor for later `read`/`close` calls.
 /// Asks each mounted filesystem in order; the first match wins. This is the
 /// merged-root open — used before any File Explorer navigation.
@@ -148,16 +164,10 @@ pub fn open(path: &str) -> Option<usize> {
     Some(insert_open_file(file))
 }
 
-/// Open `path` on a specific mount — used once the File Explorer has
-/// navigated into a particular mount's subdirectory, where `open`'s
-/// try-every-mount search doesn't apply (a path only means something within
-/// the mount that owns it).
-pub fn open_at(mount: usize, path: &str) -> Option<usize> {
-    let file = {
-        let fss = FS.lock();
-        fss.get(mount)?.open(path)
-    }?;
-    Some(insert_open_file(file))
+// read whole file
+pub fn read_all_at(mount: usize, path: &str) -> Option<Vec<u8>> {
+    let fss = FS.lock();
+    Some(fss.get(mount)?.open(path)?.data)
 }
 
 /// Insert a freshly-opened file into the descriptor table, reusing a

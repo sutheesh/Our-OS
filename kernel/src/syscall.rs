@@ -331,7 +331,10 @@ fn sys_exit(code: u64) -> ! {
 const USER_SPACE_END: u64 = 0x0000_8000_0000_0000;
 
 /// Whether `ptr..ptr+len` lies entirely within the canonical user half,
-/// without wrapping.
+/// without wrapping, and is really mapped for the calling program. Without
+/// the mapping check a bad pointer would page fault inside the kernel.
 fn is_user_range(ptr: u64, len: u64) -> bool {
-    ptr < USER_SPACE_END && len <= USER_SPACE_END - ptr
+    ptr < USER_SPACE_END
+        && len <= USER_SPACE_END - ptr
+        && crate::paging::user_range_mapped(ptr as usize, len as usize)
 }

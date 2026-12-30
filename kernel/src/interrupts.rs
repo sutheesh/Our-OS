@@ -312,9 +312,20 @@ pub fn tick() {
     crate::task::wake_due_sleepers();
 }
 
+// end crashed program
+fn kill_if_user(frame: &InterruptStackFrame) {
+    if frame.code_segment & 3 != 3 {
+        return;
+    }
+    // DO NOT REMOVE
+    unsafe { core::arch::asm!("swapgs", options(nostack)) };
+    crate::process::exit_current(crate::process::CRASH_EXIT_CODE)
+}
+
 extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
     serial_println!("[exception] Divide error at {:#x}", frame.instruction_pointer);
     println!("[exception] Divide error");
+    kill_if_user(&frame);
     halt_loop();
 }
 
@@ -340,6 +351,7 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, error_c
     );
     println!("[exception] Page fault at {:#x}", address);
     println!("             error code: {:#x}", error_code);
+    kill_if_user(&frame);
     halt_loop();
 }
 
@@ -366,6 +378,7 @@ extern "x86-interrupt" fn mouse_handler(_frame: InterruptStackFrame) {
 extern "x86-interrupt" fn default_handler(frame: InterruptStackFrame) {
     serial_println!("[exception] Unhandled exception at {:#x}", frame.instruction_pointer);
     println!("[exception] Unhandled exception at {:#x}", frame.instruction_pointer);
+    kill_if_user(&frame);
     halt_loop();
 }
 
@@ -379,5 +392,6 @@ extern "x86-interrupt" fn default_handler_with_err(frame: InterruptStackFrame, e
         "[exception] Unhandled exception at {:#x}",
         frame.instruction_pointer
     );
+    kill_if_user(&frame);
     halt_loop();
 }

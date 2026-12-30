@@ -330,6 +330,27 @@ pub fn new_user_pml4() -> usize {
     user_pml4
 }
 
+// check program memory
+pub fn user_range_mapped(vaddr: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let cr3: usize;
+    // SAFETY: only reads CR3.
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
+    let root = table(cr3 & ADDR_MASK as usize);
+
+    let first = vaddr & !(PAGE_SIZE - 1);
+    // 4K pages only
+    (first..vaddr + len).step_by(PAGE_SIZE).all(|page| unsafe {
+        let need = PRESENT | USER;
+        next_table_or(root, pml4_index(page), false, 0)
+            .and_then(|pdpt| next_table_or(pdpt, pdpt_index(page), false, 0))
+            .and_then(|pd| next_table_or(pd, pd_index(page), false, 0))
+            .is_some_and(|pt| *pt.add(pt_index(page)) & need == need)
+    })
+}
+
 /// Unmap the 4 KiB page at `vaddr`, flushing its TLB entry.
 ///
 /// Returns `false` if the address is not 4 KiB aligned or was not mapped.

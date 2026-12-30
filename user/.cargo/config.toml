@@ -3,7 +3,6 @@ target = "x86_64-unknown-none.json"
 
 [target.'cfg(target_os = "none")']
 rustflags = [
-    "-C", "link-arg=-T/Users/sutheeshsukumaran/Developer/OS/user/linker.ld",
     "-C", "link-arg=--no-rosegment",
 ]
 

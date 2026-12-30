@@ -16,11 +16,20 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use crate::framebuffer;
 use crate::html;
+use crate::keyboard::CTRL_S;
 use crate::mouse;
 use crate::net;
 use crate::rtc;
 use crate::vfs;
 use crate::wallpapers;
+
+mod close_box;
+mod note_lines;
+mod notepad;
+
+use close_box::*;
+use note_lines::*;
+use notepad::*;
 
 /// Height of the macOS-style top menu bar.
 pub const MENU_BAR_H: usize = 28;
@@ -110,6 +119,7 @@ fn restyle_windows() {
                 load_explorer_dir(w, mount, path);
             }
             AppState::FileView { .. } => draw_file_view(w),
+            AppState::Notepad { .. } => draw_notepad(w),
             _ => {
                 let mut name = [0u8; 32];
                 let n = w.title_len.min(31);
@@ -281,6 +291,20 @@ enum AppState {
     /// A read-only view of a file's contents, opened by double-clicking it
     /// in the File Explorer.
     FileView { text: String },
+    Notepad {
+        // raw bytes
+        text: Vec<u8>,
+        caret: usize,
+        // first visible line
+        top: usize,
+        // column for Up/Down
+        goal: Option<usize>,
+        // not saved yet
+        dirty: bool,
+        // mount and path
+        file: Option<(usize, String)>,
+        status: &'static str,
+    },
     /// The Chrome-shaped browser.
     Browser {
         tabs: Vec<Tab>,
@@ -532,29 +556,20 @@ fn draw_explorer(win: &mut Window) {
     }
 }
 
-/// Read a file via the VFS and open it in a new read-only viewer window.
+// open file
 fn open_file_viewer(mount: usize, path: &str, title: &str) {
-    // Cap how much of a file we'll load into a view window — this is a
-    // simple viewer, not a general-purpose editor.
     const MAX_PREVIEW: usize = 16 * 1024;
-    let Some(fd) = vfs::open_at(mount, path) else {
+    let Some(content) = vfs::read_all_at(mount, path) else {
+        crate::serial_println!("[explorer] could not open '{}'", path);
         return;
     };
-    let mut content = Vec::new();
-    let mut buf = [0u8; 512];
-    loop {
-        let n = vfs::read(fd, &mut buf).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        content.extend_from_slice(&buf[..n]);
-        if content.len() >= MAX_PREVIEW {
-            break;
-        }
+    if content.len() <= NOTE_MAX_LEN {
+        open_note(mount, path, title, content);
+        return;
     }
-    vfs::close(fd);
-    let text = String::from_utf8_lossy(&content).into_owned();
 
+    let text = String::from_utf8_lossy(&content[..MAX_PREVIEW]).into_owned();
+    drop(content);
     let id = create_window(160, 110, 460, 320, title);
     let mut windows = WINDOWS.lock();
     if let Some(w) = windows.get_mut(id) {
@@ -661,16 +676,18 @@ fn win_mini_file(win: &mut Window, ox: usize, oy: usize) {
     win_fill(win, ox + 3, oy + 9, 7, 1, grey);
 }
 
-fn populate_notepad(win: &mut Window) {
-    framebuffer::draw_text(&mut win.pixels, win.w, 12, 8, "Untitled - Notepad", text());
-    framebuffer::draw_text(
-        &mut win.pixels,
-        win.w,
-        12,
-        8 + framebuffer::text_height() + 6,
-        "Type something...",
-        text_dim(),
-    );
+// bring window to front
+fn focus_window(id: usize) {
+    let mut windows = WINDOWS.lock();
+    for (i, w) in windows.iter_mut().enumerate() {
+        w.focused = i == id;
+        if i == id {
+            w.visible = true;
+            w.minimized = false;
+            w.z = NEXT_Z.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    mark_content_dirty();
 }
 
 fn populate_settings(win: &mut Window) {
@@ -1662,6 +1679,18 @@ enum MenuAction {
     Refresh,
     /// Open Settings on the Personalization (wallpaper) page.
     Personalization,
+    NewNote,
+    Save,
+    SaveAs,
+    CutAll,
+    CopyAll,
+    Paste,
+    ToggleTheme,
+    Minimize,
+    Maximize,
+    CloseWindow,
+    About,
+    Nothing,
 }
 
 /// An open context menu: its items, position, and the window it belongs to
@@ -1690,6 +1719,10 @@ struct RenameState {
     old_name: String,
     /// The text field's current contents, edited in place as the user types.
     text: String,
+    // Save As box
+    saving: bool,
+    then_close: bool,
+    error: Option<&'static str>,
 }
 
 /// The open rename box, or `None`.
@@ -1725,6 +1758,7 @@ fn open_context_menu(x: usize, y: usize, items: Vec<(String, MenuAction)>, owner
 
 /// Dismiss the open context menu, if any.
 fn close_context_menu() {
+    OPEN_TITLE.store(usize::MAX, Ordering::Relaxed);
     if MENU.lock().take().is_some() {
         mark_content_dirty();
     }
@@ -1749,6 +1783,8 @@ fn take_context_menu_action(mx: i32, my: i32) -> Option<(Option<usize>, MenuActi
     }
     let owner = m.owner;
     let action = menu.take().unwrap().items.remove(idx).1;
+    OPEN_TITLE.store(usize::MAX, Ordering::Relaxed);
+    mark_content_dirty();
     Some((owner, action))
 }
 
@@ -1765,10 +1801,11 @@ fn draw_context_menu() {
     let (mx, my) = mouse::position();
     let mx = mx as usize;
     let my = my as usize;
-    for (i, (label, _)) in m.items.iter().enumerate() {
+    for (i, (label, action)) in m.items.iter().enumerate() {
+        let nothing = matches!(action, MenuAction::Nothing);
         let iy = m.y + MENU_PAD + i * MENU_ITEM_H;
         let hover = mx >= m.x && mx < m.x + m.w && my >= iy && my < iy + MENU_ITEM_H;
-        if hover {
+        if hover && !nothing {
             framebuffer::fill_rounded_rect_alpha(
                 m.x + 4,
                 iy,
@@ -1783,7 +1820,7 @@ fn draw_context_menu() {
             m.x + 14,
             iy + (MENU_ITEM_H - framebuffer::text_height()) / 2,
             label,
-            text(),
+            if nothing { text_dim() } else { text() },
         );
     }
 }
@@ -1895,7 +1932,163 @@ fn run_menu_action(action: MenuAction, owner: Option<usize>) {
             }
         }
         MenuAction::Personalization => open_settings_personalization(),
+        MenuAction::NewNote => {
+            create_app_window("Notepad");
+        }
+        MenuAction::Save | MenuAction::SaveAs => {
+            if let Some(id) = owner {
+                save_note(id, matches!(action, MenuAction::SaveAs), false);
+            }
+        }
+        MenuAction::ToggleTheme => toggle_theme(),
+        MenuAction::About => open_or_focus("About OS"),
+        MenuAction::CutAll
+        | MenuAction::CopyAll
+        | MenuAction::Paste
+        | MenuAction::Minimize
+        | MenuAction::Maximize
+        | MenuAction::CloseWindow => {
+            let mut windows = WINDOWS.lock();
+            if let Some(w) = owner.and_then(|id| windows.get_mut(id)) {
+                run_window_action(action, w);
+            }
+            mark_content_dirty();
+        }
+        MenuAction::Nothing => {}
     }
+}
+
+fn run_window_action(action: MenuAction, w: &mut Window) {
+    match action {
+        MenuAction::Minimize => w.minimized = true,
+        MenuAction::CloseWindow => request_close(w),
+        MenuAction::Maximize => {
+            let (sw, sh) = framebuffer::screen_size();
+            toggle_maximize(w, sw, sh);
+        }
+        MenuAction::Paste => note_insert(w, &CLIPBOARD.lock()),
+        MenuAction::CutAll | MenuAction::CopyAll => {
+            if let AppState::Notepad { text, caret, goal, dirty, status, .. } = &mut w.app {
+                *goal = None;
+                if matches!(action, MenuAction::CutAll) {
+                    *CLIPBOARD.lock() = core::mem::take(text);
+                    *caret = 0;
+                    *dirty = true;
+                    *status = "Not saved";
+                } else {
+                    *CLIPBOARD.lock() = text.clone();
+                    *status = "Copied";
+                }
+            }
+            draw_notepad(w);
+        }
+        _ => {}
+    }
+}
+
+
+// menu bar
+
+const MENU_TITLES: &[&str] = &["File", "Edit", "View", "Window", "Help"];
+
+// open menu
+static OPEN_TITLE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+// title positions
+fn menu_title_spans(app_name: &str) -> Vec<(usize, usize)> {
+    let app_x = 28 + framebuffer::text_width("Our OS") + 18;
+    let mut x = app_x + framebuffer::text_width(app_name) + 18;
+    MENU_TITLES
+        .iter()
+        .map(|t| {
+            let w = framebuffer::text_width(t);
+            let span = (x, w);
+            x += w + 18;
+            span
+        })
+        .collect()
+}
+
+fn active_window() -> (Option<usize>, String) {
+    let windows = WINDOWS.lock();
+    match windows.iter().find(|w| w.focused && w.visible && !w.minimized) {
+        Some(w) => {
+            let title = core::str::from_utf8(&w.title[..w.title_len]).unwrap_or("");
+            (Some(w.id), title.to_string())
+        }
+        None => (None, String::from("Desktop")),
+    }
+}
+
+// open menu
+fn open_title_menu(mx: i32) -> bool {
+    let (owner, app_name) = active_window();
+    let spans = menu_title_spans(&app_name);
+    let Some(i) = spans.iter().position(|&(x, w)| {
+        mx >= x as i32 - 9 && mx < (x + w + 9) as i32
+    }) else {
+        return false;
+    };
+    let items = title_menu_items(i, owner);
+    open_context_menu(spans[i].0.saturating_sub(14), MENU_BAR_H, items, owner);
+    OPEN_TITLE.store(i, Ordering::Relaxed);
+    true
+}
+
+// menu items
+fn title_menu_items(title: usize, owner: Option<usize>) -> Vec<(String, MenuAction)> {
+    let windows = WINDOWS.lock();
+    let win = owner.and_then(|id| windows.get(id));
+    let notepad = matches!(win.map(|w| &w.app), Some(AppState::Notepad { .. }));
+    let mut items: Vec<(&str, MenuAction)> = Vec::new();
+    match MENU_TITLES[title] {
+        "File" => {
+            items.push(("New Note", MenuAction::NewNote));
+            if notepad {
+                items.push(("Save  (Ctrl+S)", MenuAction::Save));
+                items.push(("Save As...", MenuAction::SaveAs));
+            }
+            if let Some(AppState::Explorer { path, .. }) = win.map(|w| &w.app) {
+                if path.is_empty() {
+                    items.push(("New Folder", MenuAction::NewFolder));
+                    items.push(("New File", MenuAction::NewFile));
+                }
+            }
+        }
+        "Edit" => {
+            if notepad {
+                items.push(("Cut All", MenuAction::CutAll));
+                items.push(("Copy All", MenuAction::CopyAll));
+                items.push(("Paste", MenuAction::Paste));
+            }
+            if let Some(AppState::Explorer { path, selected: Some(row), .. }) = win.map(|w| &w.app) {
+                // skip the .. row
+                if path.is_empty() || *row > 0 {
+                    items.push(("Rename", MenuAction::Rename));
+                }
+            }
+        }
+        "View" => {
+            let dark = THEME.load(Ordering::Relaxed);
+            items.push((if dark { "Light Mode" } else { "Dark Mode" }, MenuAction::ToggleTheme));
+            items.push(("Change Wallpaper", MenuAction::Personalization));
+            if matches!(win.map(|w| &w.app), Some(AppState::Explorer { .. })) {
+                items.push(("Refresh", MenuAction::Refresh));
+            }
+        }
+        "Window" => {
+            if let Some(w) = win {
+                items.push(("Minimize", MenuAction::Minimize));
+                items.push((if w.maximized { "Restore" } else { "Maximize" }, MenuAction::Maximize));
+                items.push(("Close", MenuAction::CloseWindow));
+            }
+        }
+        _ => items.push(("About Our OS", MenuAction::About)),
+    }
+    if items.is_empty() {
+        items.push(("Nothing here yet", MenuAction::Nothing));
+    }
+    items.into_iter().map(|(s, a)| (s.to_string(), a)).collect()
 }
 
 /// Open the rename box for the currently-selected row in Explorer window
@@ -1924,6 +2117,9 @@ fn start_rename(window: usize) {
         dir_path: path.clone(),
         old_name: name.clone(),
         text: name.clone(),
+        saving: false,
+        then_close: false,
+        error: None,
     };
     drop(windows);
     *RENAME.lock() = Some(state);
@@ -2096,6 +2292,12 @@ fn handle_client_click(window_id: usize, w: &mut Window, mx: i32, my: i32) -> Op
             PendingOpen::ViewFile { mount: target_mount, path: full_path, title: name.clone() }
         });
     }
+    if matches!(&w.app, AppState::Notepad { .. }) {
+        let cx = (mx - w.x) as usize;
+        let cy = (my - (w.y + TITLE_H as i32)) as usize;
+        handle_notepad_click(w, cx, cy);
+        return None;
+    }
     if matches!(&w.app, AppState::Settings { .. }) {
         let cx = (mx - w.x) as usize;
         let cy = (my - (w.y + TITLE_H as i32)) as usize;
@@ -2206,6 +2408,16 @@ pub fn handle_mouse() {
         mark_content_dirty();
     }
 
+    // close box first
+    if CLOSING.lock().is_some() {
+        if left && !prev {
+            if let Some(answer) = close_box_hit(mx, my) {
+                answer_close(answer);
+            }
+        }
+        return;
+    }
+
     // ── Right-click: dismiss whatever menu is open, then offer the context
     // menu of whatever's under the cursor — the File Explorer's inside an
     // Explorer window, the desktop's (Change Wallpaper) on empty desktop.
@@ -2229,7 +2441,17 @@ pub fn handle_mouse() {
         if left && !prev {
             match take_context_menu_action(mx, my) {
                 Some((owner, action)) => run_menu_action(action, owner),
-                None => close_context_menu(),
+                None => {
+                    let was = OPEN_TITLE.load(Ordering::Relaxed);
+                    close_context_menu();
+                    // switch or close menu
+                    if my < MENU_BAR_H as i32
+                        && open_title_menu(mx)
+                        && OPEN_TITLE.load(Ordering::Relaxed) == was
+                    {
+                        close_context_menu();
+                    }
+                }
             }
         }
         return;
@@ -2255,6 +2477,8 @@ pub fn handle_mouse() {
         if my < MENU_BAR_H as i32 {
             if let Some(action) = menu_bar_hit(mx, sw) {
                 handle_taskbar(action);
+            } else {
+                open_title_menu(mx);
             }
             return;
         }
@@ -2295,7 +2519,7 @@ pub fn handle_mouse() {
                 let min_x = w.x + w.w as i32 - 120;
 
                 if mx >= close_x {
-                    w.visible = false;
+                    request_close(w);
                     mark_content_dirty();
                     return;
                 }
@@ -2375,6 +2599,7 @@ fn toggle_maximize(w: &mut Window, sw: usize, sh: usize) {
         w.maximized = true;
     }
     w.pixels.resize(w.w * w.h, surface_bright());
+    draw_notepad(w);
     mark_content_dirty();
 }
 
@@ -2474,7 +2699,9 @@ fn handle_rename_key(byte: u8) {
             // Enter: confirm. Take the state so the box closes regardless
             // of whether the rename actually succeeds.
             let Some(r) = RENAME.lock().take() else { return };
-            if r.text.is_empty() || r.text == r.old_name {
+            if r.saving {
+                finish_save_as(r);
+            } else if r.text.is_empty() || r.text == r.old_name {
                 // Nothing to do (empty or unchanged) — just close.
             } else if vfs::rename_at(r.mount, &r.dir_path.join("/"), &r.old_name, &r.text) {
                 let mut windows = WINDOWS.lock();
@@ -2513,6 +2740,15 @@ fn handle_rename_key(byte: u8) {
 }
 
 pub fn handle_key(byte: u8) {
+    if CLOSING.lock().is_some() {
+        match byte {
+            b'\n' => answer_close(CloseAnswer::Save),
+            0x1B => answer_close(CloseAnswer::Cancel),
+            _ => {}
+        }
+        return;
+    }
+
     // The rename box, if open, swallows every keystroke.
     if RENAME.lock().is_some() {
         handle_rename_key(byte);
@@ -2548,6 +2784,18 @@ pub fn handle_key(byte: u8) {
     };
     if browser_typing {
         handle_browser_key(w, byte);
+        return;
+    }
+
+    if matches!(&w.app, AppState::Notepad { .. }) {
+        if byte == CTRL_S {
+            let id = w.id;
+            drop(windows);
+            save_note(id, false, false);
+        } else {
+            handle_notepad_key(w, byte);
+            mark_content_dirty();
+        }
         return;
     }
 
@@ -2636,6 +2884,8 @@ pub fn composite() {
         draw_rename_box();
     }
 
+    draw_close_box();
+
     // 8. Cursor on top.
     draw_cursor();
 }
@@ -2652,14 +2902,20 @@ fn draw_rename_box() {
 
     framebuffer::draw_drop_shadow(x, y, w, h, 10, 4);
     rounded_surface(x, y, w, h, 10, surface_bright(), surface_border());
-    framebuffer::put_text(x + 16, y + 14, "Rename", text());
+    let heading = if r.saving { "Save as" } else { "Rename" };
+    framebuffer::put_text(x + 16, y + 14, heading, text());
 
     rounded_surface(x + 16, y + 44, w - 32, 32, 6, surface(), surface_border());
     framebuffer::put_text(x + 24, y + 52, &r.text, text());
     let caret_x = x + 24 + framebuffer::text_width(&r.text) + 1;
     framebuffer::fill_rect(caret_x, y + 50, 1, framebuffer::text_height(), text());
 
-    framebuffer::put_text(x + 16, y + h - 26, "Enter to confirm, Esc to cancel", text_dim());
+    match r.error {
+        Some(e) => framebuffer::put_text(x + 16, y + h - 26, e, danger()),
+        None => {
+            framebuffer::put_text(x + 16, y + h - 26, "Enter to confirm, Esc to cancel", text_dim())
+        }
+    }
 }
 
 /// Whether the *desktop* (anything besides pure cursor position — windows,
@@ -3226,31 +3482,17 @@ fn draw_menu_bar(sw: usize, _sh: usize) {
 
     // The focused window's title (the "active app"), or "Desktop" when nothing
     // is focused — mirroring macOS showing "Finder" on an empty desktop.
-    let mut title_buf = [0u8; 32];
-    let title_len = {
-        let windows = WINDOWS.lock();
-        match windows.iter().find(|w| w.focused && w.visible && !w.minimized) {
-            Some(w) => {
-                let n = w.title_len.min(31);
-                title_buf[..n].copy_from_slice(&w.title[..n]);
-                n
-            }
-            None => 0,
-        }
-    };
-    let app_name = if title_len > 0 {
-        core::str::from_utf8(&title_buf[..title_len]).unwrap_or("")
-    } else {
-        "Desktop"
-    };
+    let (_, app_name) = active_window();
     let app_x = 28 + framebuffer::text_width("Our OS") + 18;
-    framebuffer::put_text(app_x, ty, app_name, text());
+    framebuffer::put_text(app_x, ty, &app_name, text());
 
     // Standard macOS-style application menus after the app name.
-    let mut menu_x = app_x + framebuffer::text_width(app_name) + 18;
-    for item in ["File", "Edit", "View", "Window", "Help"] {
-        framebuffer::put_text(menu_x, ty, item, text_dim());
-        menu_x += framebuffer::text_width(item) + 18;
+    let open = OPEN_TITLE.load(Ordering::Relaxed);
+    for (i, (x, w)) in menu_title_spans(&app_name).into_iter().enumerate() {
+        if i == open {
+            framebuffer::fill_rect_alpha(x - 9, 0, w + 18, MENU_BAR_H - 1, text_dim(), 40);
+        }
+        framebuffer::put_text(x, ty, MENU_TITLES[i], text_dim());
     }
 
     // Right: network status, theme toggle, date, time.

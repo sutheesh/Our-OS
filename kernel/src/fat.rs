@@ -1,5 +1,5 @@
-//! FAT16 filesystem: reads files and directories, and creates new root-level
-//! files and directories.
+//! FAT16 filesystem: reads files and directories, creates new root-level
+//! files and directories, and saves file contents.
 //!
 //! Parses the boot-sector BPB, walks directory entries to find files and
 //! subdirectories, and follows FAT cluster chains to read their contents.
@@ -7,7 +7,7 @@
 //! format is decoupled from the disk hardware. Creation is deliberately
 //! minimal: it allocates a free root-directory slot (and, for directories, a
 //! free cluster) and writes the 32-byte entry — enough for the File Explorer's
-//! "New Folder / New File" without implementing file-content writes.
+//! "New Folder / New File". Saving replaces a file's whole contents.
 //!
 //! Scope: FAT16 only (16-bit FAT entries, no FAT12 1.5-byte packing, no
 //! FAT32). Long file names (LFN) are *skipped* when scanning directories — we
@@ -150,23 +150,58 @@ impl Fat {
 
     /// Find a free cluster (FAT entry 0x0000), or `None` if the disk is full.
     fn find_free_cluster(&self) -> Option<u32> {
-        let count = self.cluster_count();
-        for cluster in 2..=count + 1 {
-            if self.next_cluster(cluster) == 0 {
-                return Some(cluster);
-            }
-        }
-        None
+        self.find_free_clusters(1)?.pop()
     }
 
-    /// Zero a cluster's data sectors — a fresh directory is just a run of
-    /// 0x00 end-of-directory markers.
-    fn zero_cluster(&self, cluster: u32) {
-        let first_sector = self.data_start + (cluster - 2) * self.sectors_per_cluster;
-        let zeros = [0u8; 512];
-        for s in 0..self.sectors_per_cluster {
-            self.disk.write_sector(first_sector + s, &zeros);
+    fn find_free_clusters(&self, n: usize) -> Option<Vec<u32>> {
+        let free: Vec<u32> = (2..self.cluster_count() + 2)
+            .filter(|&c| self.next_cluster(c) == 0)
+            .take(n)
+            .collect();
+        (free.len() == n).then_some(free)
+    }
+
+    // write data and link it
+    fn write_chain(&self, clusters: &[u32], data: &[u8]) -> bool {
+        let per_cluster = self.sectors_per_cluster as usize;
+        for (i, chunk) in data.chunks(512).enumerate() {
+            let mut sector = [0u8; 512];
+            sector[..chunk.len()].copy_from_slice(chunk);
+            let first = self.data_start + (clusters[i / per_cluster] - 2) * self.sectors_per_cluster;
+            if !self.disk.write_sector(first + (i % per_cluster) as u32, &sector) {
+                return false;
+            }
         }
+        clusters.iter().enumerate().all(|(i, &c)| {
+            let next = clusters.get(i + 1).map_or(0xFFFF, |&n| n as u16);
+            self.write_fat_entry(c, next)
+        })
+    }
+
+    // all clusters in file
+    fn chain(&self, first: u32) -> Vec<u32> {
+        let max = self.cluster_count();
+        let mut out = Vec::new();
+        let mut cluster = first;
+        // stop endless loops
+        while cluster >= 2 && cluster < max + 2 && out.len() < max as usize {
+            out.push(cluster);
+            cluster = self.next_cluster(cluster);
+        }
+        out
+    }
+
+    // add . and ..
+    fn init_dir_cluster(&self, cluster: u32) -> bool {
+        let first_sector = self.data_start + (cluster - 2) * self.sectors_per_cluster;
+        let mut sector = [0u8; 512];
+        sector[..32].copy_from_slice(&dir_entry(b".          ", 0x10, cluster));
+        sector[32..64].copy_from_slice(&dir_entry(b"..         ", 0x10, 0));
+        if !self.disk.write_sector(first_sector, &sector) {
+            return false;
+        }
+        let zeros = [0u8; 512];
+        (1..self.sectors_per_cluster).all(|s| self.disk.write_sector(first_sector + s, &zeros))
     }
 
     /// Byte offset of a free 32-byte slot in the root directory (an 0x00
@@ -281,9 +316,11 @@ impl Fat {
     }
 
     /// Read the whole file starting at `first_cluster`, up to `size` bytes.
-    fn read_file(&self, first_cluster: u32, size: u32) -> Vec<u8> {
+    /// `None` if it doesn't fit in memory.
+    fn read_file(&self, first_cluster: u32, size: u32) -> Option<Vec<u8>> {
         let cluster_bytes = self.bytes_per_sector as usize * self.sectors_per_cluster as usize;
-        let mut data = Vec::with_capacity(size as usize);
+        let mut data = Vec::new();
+        data.try_reserve_exact(size as usize).ok()?;
         let mut cluster = first_cluster;
         let mut remaining = size as usize;
         let mut cluster_buf = alloc::vec![0u8; cluster_bytes];
@@ -294,7 +331,7 @@ impl Fat {
             remaining -= take;
             cluster = self.next_cluster(cluster);
         }
-        data
+        Some(data)
     }
 
     /// Read a directory's raw bytes: the root directory if `dir` is `None`,
@@ -389,6 +426,14 @@ impl Fat {
     }
 }
 
+fn dir_entry(name: &[u8; 11], attr: u8, cluster: u32) -> [u8; 32] {
+    let mut entry = [0u8; 32];
+    entry[..11].copy_from_slice(name);
+    entry[11] = attr;
+    entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+    entry
+}
+
 /// Decode an 8.3 directory-entry name into "BASE.EXT" (uppercase, as stored
 /// on disk). Trailing padding spaces are trimmed.
 fn short_name(entry: &[u8]) -> String {
@@ -458,30 +503,27 @@ impl Filesystem for Fat {
             return false;
         }
 
-        // Directories need a cluster to live in; empty files use cluster 0.
-        let first_cluster = if is_dir {
-            let Some(cluster) = self.find_free_cluster() else {
-                return false;
-            };
-            if !self.write_fat_entry(cluster, 0xFFFF) {
-                return false;
-            }
-            self.zero_cluster(cluster);
-            cluster
-        } else {
-            0
-        };
-
+        // check for space
         let Some(slot) = self.find_free_root_slot() else {
             return false;
         };
 
-        let mut entry = [0u8; 32];
-        entry[..11].copy_from_slice(&short);
-        entry[11] = if is_dir { 0x10 } else { 0x20 }; // directory / archive
-        entry[26] = (first_cluster & 0xFF) as u8;
-        entry[27] = ((first_cluster >> 8) & 0xFF) as u8;
-        self.write_root_entry(slot, &entry)
+        // empty file
+        if !is_dir {
+            return self.write_root_entry(slot, &dir_entry(&short, 0x20, 0));
+        }
+
+        let Some(cluster) = self.find_free_cluster() else {
+            return false;
+        };
+        let ok = self.write_fat_entry(cluster, 0xFFFF)
+            && self.init_dir_cluster(cluster)
+            && self.write_root_entry(slot, &dir_entry(&short, 0x10, cluster));
+        if !ok {
+            // free it
+            self.write_fat_entry(cluster, 0);
+        }
+        ok
     }
 
     fn open(&self, path: &str) -> Option<OpenFile> {
@@ -504,7 +546,7 @@ impl Filesystem for Fat {
                 if entry.is_dir {
                     return None;
                 }
-                return Some(OpenFile::new(self.read_file(entry.first_cluster, entry.size)));
+                return self.read_file(entry.first_cluster, entry.size).map(OpenFile::new);
             }
             if !entry.is_dir {
                 // A non-directory appears in the middle of the path.
@@ -547,6 +589,53 @@ impl Filesystem for Fat {
         entry.copy_from_slice(slice);
         entry[..11].copy_from_slice(&new_short);
         self.write_dir_entry(dir, offset, &entry)
+    }
+
+    fn write(&self, path: &str, data: &[u8]) -> bool {
+        if !self.valid || self.sectors_per_cluster == 0 {
+            return false;
+        }
+        let (dir_path, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let Some(dir) = self.resolve_dir(dir_path) else {
+            return false;
+        };
+        let Some(short) = to_8_3(name) else {
+            return false;
+        };
+
+        let cluster_bytes = (self.bytes_per_sector * self.sectors_per_cluster) as usize;
+        let Some(new) = self.find_free_clusters(data.len().div_ceil(cluster_bytes)) else {
+            return false;
+        };
+
+        // new files go in root
+        if self.find_entry_offset(dir, &short).is_none()
+            && (dir.is_some() || !self.create(name, false))
+        {
+            return false;
+        }
+        let Some(offset) = self.find_entry_offset(dir, &short) else {
+            return false;
+        };
+        let start = offset as usize;
+        let mut entry = [0u8; 32];
+        entry.copy_from_slice(&self.read_dir(dir)[start..start + 32]);
+        // folder or read-only
+        if entry[11] & 0x11 != 0 {
+            return false;
+        }
+        let old = u16::from_le_bytes([entry[26], entry[27]]) as u32;
+
+        // SWITCH TO NEW DATA LAST
+        entry[26..28].copy_from_slice(&(new.first().map_or(0, |&c| c as u16)).to_le_bytes());
+        entry[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let ok = self.write_chain(&new, data) && self.write_dir_entry(dir, offset, &entry);
+
+        let unused = if ok { self.chain(old) } else { new };
+        for cluster in unused {
+            self.write_fat_entry(cluster, 0);
+        }
+        ok
     }
 }
 
