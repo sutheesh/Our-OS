@@ -37,7 +37,7 @@ pub const USER_DATA_RPL3: u16 = USER_DATA_SELECTOR | 3;
 pub const USER_CODE_RPL3: u16 = USER_CODE_SELECTOR | 3;
 
 /// Index of the IST (interrupt stack table) entry used for double faults.
-pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+pub const DOUBLE_FAULT_IST_INDEX: u16 = 1;
 
 /// The x86-64 Task State Segment (104 bytes). RSP0 and IST1 are used.
 #[repr(C, packed)]
